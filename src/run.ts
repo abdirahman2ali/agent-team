@@ -6,10 +6,11 @@ import { config as loadEnv } from "dotenv";
 import { checkAuth } from "./auth.js";
 import { detectChecks, runChecks } from "./checks.js";
 import { collectDiff } from "./diff.js";
+import { graphDiagram, runGraph } from "./graph.js";
 import { validateRepo } from "./guard.js";
 import { Recorder } from "./metrics.js";
 import {
-  buildReviewLoop, defaultRunAgent, planRun, prepareRun, reviewRun, type GateDecision, type LoopStatus,
+  buildReviewLoop, defaultRunAgent, planRun, prepareRun, reviewRun, type GateDecision, type LoopOutcome, type LoopStatus,
 } from "./orchestrator.js";
 import { DesignSchema, type Design } from "./schemas.js";
 import { cleanupWorktree } from "./worktree.js";
@@ -28,6 +29,8 @@ const USAGE = [
   'run.ts --repo <name> "request"                 plan, approve, build, review',
   'run.ts --repo <name> --quick "request"         skip the design: build, review (small, clear requests)',
   'run.ts --repo <name> --plan-only "request"     stop after the approved design',
+  "run.ts --repo <name> --graph \"request\"         same flow, run as a LangGraph state graph (works with --quick, --plan-only)",
+  "run.ts --diagram                               print the graph as a Mermaid flowchart",
   "run.ts --repo <name> --review <run-name>       review an existing run worktree",
   "run.ts --repo <name> --cleanup <run-name> [--force]   remove a run's worktree and branch",
 ].join("\n  ");
@@ -53,6 +56,33 @@ const LOOP_ADVICE: Record<Exclude<LoopStatus, "approved">, string> = {
   declined: "the Engineer declined the request.",
 };
 
+/** Print the build and review results and set the exit code. Shared by the plain loop and the graph. */
+function reportLoop(repo: string, runName: string, worktree: string, loop: Pick<LoopOutcome, "status" | "build" | "review" | "rounds" | "history">): void {
+  const { build } = loop;
+  if (loop.status === "declined") {
+    log("the Engineer declined: this request is not small and clear enough for --quick. Rerun without --quick to get a design first.");
+    if (build.report?.notes.length) console.log("Engineer notes:\n- " + build.report.notes.join("\n- "));
+    if (collectDiff(worktree)) log("warning: the worktree has changes even though the Engineer declined. Check them before using.");
+    log(`when done: npm run run -- --repo ${repo} --cleanup ${runName}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  console.log("\n=== BUILD ===\n" + JSON.stringify({ status: build.status, attempts: build.attempts, report: build.report }, null, 2));
+  if (build.failures) console.log("\nLast failing output:\n" + build.failures);
+
+  console.log("\n=== REVIEW ===\n" + JSON.stringify(loop.review, null, 2));
+  if (loop.history.length > 1) {
+    console.log("\nReview history: " + loop.history.map((h) => `round ${h.round} ${h.verdict} (${h.requiredFixes} fixes)`).join(" -> "));
+  }
+
+  log(`build ${build.status}, review loop ${loop.status} after ${loop.rounds} fix round(s)`);
+  if (loop.status !== "approved") log(LOOP_ADVICE[loop.status]);
+  log(`changes are uncommitted in ${worktree}`);
+  log(`when done: npm run run -- --repo ${repo} --cleanup ${runName}`);
+  process.exitCode = loop.status === "approved" ? 0 : 1;
+}
+
 function checkRunName(runName: string): void {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(runName)) throw new Error(`Invalid run name: ${runName}`);
 }
@@ -66,10 +96,16 @@ async function main(): Promise<void> {
       force: { type: "boolean", default: false },
       quick: { type: "boolean", default: false },
       "plan-only": { type: "boolean", default: false },
+      graph: { type: "boolean", default: false },
+      diagram: { type: "boolean", default: false },
     },
     allowPositionals: true,
   });
 
+  if (values.diagram) {
+    console.log(await graphDiagram());
+    return;
+  }
   if (!values.repo) throw new Error(`Usage:\n  ${USAGE}`);
   if (values.quick && values["plan-only"]) throw new Error("--quick skips the design, so it cannot be combined with --plan-only");
 
@@ -111,6 +147,29 @@ async function main(): Promise<void> {
     const request = positionals.join(" ").trim();
     if (!request) throw new Error(`A request is required.\n  ${USAGE}`);
 
+    if (values.graph) {
+      const final = await runGraph(
+        { codeRoot, runsDir, repo: values.repo, request, quick: values.quick, planOnly: values["plan-only"] },
+        { runAgent, approve: askApproval, log, detectChecks, runChecks, collectDiff },
+      );
+      metrics.notes["mode"] = values.quick ? "graph-quick" : "graph";
+      metricsFile = path.join(runsDir, final.runName, "metrics.json");
+      log(`worktree: ${final.worktree}`);
+      if (final.outcome === "plan_approved") {
+        log("design approved");
+      } else if (final.outcome === "design_rejected" || !final.buildResult) {
+        log("design not approved");
+        process.exitCode = 1;
+      } else if (final.outcome) {
+        metrics.notes["build"] = { status: final.buildResult.status, attempts: final.buildResult.attempts };
+        metrics.notes["reviewLoop"] = { status: final.outcome, fixRounds: final.fixRounds, history: final.history };
+        reportLoop(values.repo, final.runName, final.worktree, {
+          status: final.outcome, build: final.buildResult, review: final.reviewResult, rounds: final.fixRounds, history: final.history,
+        });
+      }
+      return;
+    }
+
     let runName: string;
     let worktree: string;
     let design: Design | undefined;
@@ -146,32 +205,9 @@ async function main(): Promise<void> {
       { worktree, request, ...(design ? { design } : {}), spentUsd },
       { runAgent, log, detectChecks, runChecks, collectDiff },
     );
-    const { build } = loop;
-    metrics.notes["build"] = { status: build.status, attempts: build.attempts };
+    metrics.notes["build"] = { status: loop.build.status, attempts: loop.build.attempts };
     metrics.notes["reviewLoop"] = { status: loop.status, fixRounds: loop.rounds, history: loop.history };
-
-    if (loop.status === "declined") {
-      log("the Engineer declined: this request is not small and clear enough for --quick. Rerun without --quick to get a design first.");
-      if (build.report?.notes.length) console.log("Engineer notes:\n- " + build.report.notes.join("\n- "));
-      if (collectDiff(worktree)) log("warning: the worktree has changes even though the Engineer declined. Check them before using.");
-      log(`when done: npm run run -- --repo ${values.repo} --cleanup ${runName}`);
-      process.exitCode = 1;
-      return;
-    }
-
-    console.log("\n=== BUILD ===\n" + JSON.stringify({ status: build.status, attempts: build.attempts, report: build.report }, null, 2));
-    if (build.failures) console.log("\nLast failing output:\n" + build.failures);
-
-    console.log("\n=== REVIEW ===\n" + JSON.stringify(loop.review, null, 2));
-    if (loop.history.length > 1) {
-      console.log("\nReview history: " + loop.history.map((h) => `round ${h.round} ${h.verdict} (${h.requiredFixes} fixes)`).join(" -> "));
-    }
-
-    log(`build ${build.status}, review loop ${loop.status} after ${loop.rounds} fix round(s)`);
-    if (loop.status !== "approved") log(LOOP_ADVICE[loop.status]);
-    log(`changes are uncommitted in ${worktree}`);
-    log(`when done: npm run run -- --repo ${values.repo} --cleanup ${runName}`);
-    process.exitCode = loop.status === "approved" ? 0 : 1;
+    reportLoop(values.repo, runName, worktree, loop);
   } finally {
     if (metrics.calls.length > 0) {
       console.error(`\n${metrics.format()}\n(est. = SDK estimate at API prices. On a subscription this is usage against your plan limits, not a bill.)`);

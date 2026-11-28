@@ -37,7 +37,7 @@ export interface PlanOutcome {
   costUsd: number;
 }
 
-function readReadme(worktree: string): string {
+export function readReadme(worktree: string): string {
   const file = path.join(worktree, "README.md");
   return existsSync(file) ? readFileSync(file, "utf8") : "(no README.md)";
 }
@@ -269,7 +269,7 @@ export function formatFixes(review: Review): string {
 }
 
 /** A rough identity for a set of fixes, so a Reviewer repeating itself is noticed. Wording varies, so it only compares the start of each issue. */
-function fixKey(review: Review): string {
+export function fixKey(review: Review): string {
   return review.requiredFixes
     .map((f) => `${f.file}|${f.issue.toLowerCase().replace(/\s+/g, " ").trim().slice(0, 60)}`)
     .sort()
