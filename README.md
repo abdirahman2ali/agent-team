@@ -87,6 +87,17 @@ flowchart LR
 | Two enforcement points | The guard runs as a `PreToolUse` hook (which fires for every call) and again in `canUseTool` as a backstop |
 | Isolation | No user settings loaded, a minimal environment, and per-agent turn and cost caps |
 
+## Graph mode
+
+`--graph` runs the same flow as a LangGraph state graph (`src/graph.ts`). Nodes call the same orchestrator functions, so the agents, guard and checks are unchanged. Only the control flow moves into edges: the gate loops back to the Architect on feedback, and the review loops back to the build on required fixes. It works with `--quick` and `--plan-only`.
+
+```bash
+npm run run -- --repo <name> --graph "request"
+npm run run -- --diagram
+```
+
+`--diagram` prints the graph as a Mermaid flowchart without running anything. The stop conditions in the review node mirror `buildReviewLoop`, so a change to one needs the same change in the other.
+
 ## Modes
 
 - **Full flow:** worktree, Architect design, human approval, build loop, review loop.
